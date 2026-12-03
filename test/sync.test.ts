@@ -128,4 +128,52 @@ describe("sync engine", () => {
     const c = syncStamp(t.db);
     expect(Date.parse(c)).toBe(Date.parse(future) + 1);
   });
+
+  test("incremental sync sends updatedSince and adaptively halves page size on timeout", async () => {
+    const { ApiConnectionError, ApiRequestError } = await import("../src/lib/api.ts");
+    const t = tmpDb(); cleanup = t.cleanup;
+    const all = Array.from({ length: 60 }, (_, i) => issue(i + 1, { status: "done" }));
+    const base = new StubReader({ issues: all, comments: {} });
+
+    // Simulate a server that times out whenever limit > 30 and succeeds on smaller pages.
+    let timedOutOnce = false;
+    const flaky = {
+      calls: [] as string[],
+      async get<T>(p: string): Promise<T> {
+        this.calls.push(p);
+        if (p.includes("/issues?")) {
+          const q = new URLSearchParams(p.split("?")[1] ?? "");
+          if (Number(q.get("limit")) > 30) {
+            timedOutOnce = true;
+            throw new ApiConnectionError(p, "timeout after 45000ms");
+          }
+        }
+        return base.get<T>(p);
+      },
+    };
+
+    const r1 = await syncCompany(t.db, flaky, TARGET, { comments: "none", pageSize: 60 });
+    expect(r1.status).toBe("ok");
+    expect(timedOutOnce).toBe(true);
+    expect(listIssues(t.db, { companyId: COMPANY_ID })).toHaveLength(60);
+
+    // Incremental sync sends updatedSince, and falls back cleanly if a legacy server rejects it with 400.
+    let rejectedOnce = false;
+    const legacy = {
+      calls: [] as string[],
+      async get<T>(p: string): Promise<T> {
+        this.calls.push(p);
+        if (p.includes("updatedSince=")) {
+          rejectedOnce = true;
+          throw new ApiRequestError(400, "unknown parameter updatedSince", p);
+        }
+        return base.get<T>(p);
+      },
+    };
+    const r2 = await syncCompany(t.db, legacy, TARGET, { comments: "none" });
+    expect(r2.status).toBe("ok");
+    expect(rejectedOnce).toBe(true);
+    expect(legacy.calls.some((c) => c.includes("updatedSince="))).toBe(true);
+    expect(legacy.calls.some((c) => c.includes("/issues?") && !c.includes("updatedSince="))).toBe(true);
+  });
 });

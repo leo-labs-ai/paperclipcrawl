@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { apiPath, ApiRequestError, describeApiError, type PaperclipReader } from "./api.ts";
+import { apiPath, ApiRequestError, describeApiError, isRetryableError, type PaperclipReader } from "./api.ts";
 import type { ResolvedTarget } from "./context.ts";
 import {
   deleteCommentsNotSyncedSince, getSyncState, markCommentsSynced, pruneNotSyncedSince, putSyncState, syncStamp,
@@ -8,8 +8,10 @@ import {
 
 type Rec = Record<string, unknown>;
 
-/** Server contract (server/src/routes/issues.ts): limit ≤ 1000, offset, sortField=updated, sortDir. */
-export const ISSUE_PAGE = 500;
+/** Server contract (server/src/routes/issues.ts): limit ≤ 1000, offset, sortField=updated, sortDir, updatedSince. */
+export const ISSUE_PAGE = 100;
+/** Floor for adaptive page-size halving when large issue pages time out on big companies. */
+export const MIN_ISSUE_PAGE = 25;
 /** Server contract: comments limit ≤ 500, afterCommentId, order asc|desc. */
 export const COMMENT_PAGE = 500;
 /** Open statuses whose comment threads may move without bumping issue.updatedAt. */
@@ -24,6 +26,8 @@ export interface SyncOptions {
   comments?: "none" | "changed" | "all";
   /** Max concurrent comment fetches. */
   concurrency?: number;
+  /** Initial issues page size (halves adaptively down to MIN_ISSUE_PAGE on retryable errors). */
+  pageSize?: number;
   log?: (line: string) => void;
 }
 
@@ -83,23 +87,56 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   return out;
 }
 
-/** Fetch every page of issues, newest-updated first; stop once a page's oldest item predates `since`. */
-export async function fetchIssues(api: PaperclipReader, companyId: string, since: string | null, log?: (l: string) => void): Promise<Rec[]> {
+/** Fetch every page of issues, newest-updated first; uses server updatedSince when supported and halves page size on transient timeouts. */
+export async function fetchIssues(
+  api: PaperclipReader,
+  companyId: string,
+  since: string | null,
+  log?: (l: string) => void,
+  initialPageSize = ISSUE_PAGE,
+): Promise<Rec[]> {
   const out: Rec[] = [];
+  const seen = new Set<string>();
   const sinceMs = since ? Date.parse(since) : NaN;
+  let useUpdatedSince = Boolean(since && Number.isFinite(sinceMs));
+  let pageSize = Math.max(MIN_ISSUE_PAGE, Math.min(1000, Math.floor(initialPageSize || ISSUE_PAGE)));
   let offset = 0;
+
   for (;;) {
-    const params = new URLSearchParams({ limit: String(ISSUE_PAGE), offset: String(offset), sortField: "updated", sortDir: "desc" });
-    const page = asArray(await api.get(`${apiPath`/api/companies/${companyId}/issues`}?${params.toString()}`));
-    out.push(...page);
-    log?.(`  issues page offset=${offset} got=${page.length}`);
-    if (page.length < ISSUE_PAGE) break;
+    const params = new URLSearchParams({ limit: String(pageSize), offset: String(offset), sortField: "updated", sortDir: "desc" });
+    if (useUpdatedSince && since) params.set("updatedSince", since);
+    let page: Rec[];
+    try {
+      page = asArray(await api.get(`${apiPath`/api/companies/${companyId}/issues`}?${params.toString()}`));
+    } catch (err) {
+      if (useUpdatedSince && err instanceof ApiRequestError && err.status === 400) {
+        useUpdatedSince = false;
+        log?.("  issues: server rejected updatedSince; falling back to client-side cursor");
+        continue;
+      }
+      if (isRetryableError(err) && pageSize > MIN_ISSUE_PAGE) {
+        const nextSize = Math.max(MIN_ISSUE_PAGE, Math.floor(pageSize / 2));
+        log?.(`  issues page offset=${offset} limit=${pageSize} failed (${describeApiError(err)}); retrying with limit=${nextSize}`);
+        pageSize = nextSize;
+        continue;
+      }
+      throw err;
+    }
+
+    for (const item of page) {
+      const id = typeof item.id === "string" ? item.id : null;
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      out.push(item);
+    }
+    log?.(`  issues page offset=${offset} limit=${pageSize} got=${page.length}`);
+    if (page.length < pageSize) break;
     if (Number.isFinite(sinceMs)) {
       const last = page[page.length - 1];
       const lastUpdated = Date.parse(String(last?.updatedAt ?? ""));
       if (Number.isFinite(lastUpdated) && lastUpdated < sinceMs) break;
     }
-    offset += ISSUE_PAGE;
+    offset += page.length;
   }
   if (Number.isFinite(sinceMs)) {
     return out.filter((i) => {
@@ -220,7 +257,7 @@ export async function syncCompany(db: Database, api: PaperclipReader, target: Re
   let commentsHydrated = 0;
   let changedIds: string[] = [];
   try {
-    const rows = await fetchIssues(api, companyId, since, log);
+    const rows = await fetchIssues(api, companyId, since, log, opts.pageSize);
     const at = runStamp(startedAt);
     const prevUpdated = new Map<string, string | null>();
     if (rows.length > 0) {
