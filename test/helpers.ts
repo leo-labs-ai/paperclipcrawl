@@ -65,7 +65,15 @@ export class StubReader implements PaperclipReader {
       const limit = Number(q.get("limit") ?? 500);
       const offset = Number(q.get("offset") ?? 0);
       const dir = q.get("sortDir") === "asc" ? 1 : -1;
-      const sorted = [...this.data.issues].sort((a, b) => dir * (Date.parse(String(a.updatedAt)) - Date.parse(String(b.updatedAt))));
+      const updatedSince = q.get("updatedSince");
+      const sinceMs = updatedSince ? Date.parse(updatedSince) : NaN;
+      const filtered = Number.isFinite(sinceMs)
+        ? this.data.issues.filter((i) => {
+          const t = Date.parse(String(i.updatedAt ?? ""));
+          return !Number.isFinite(t) || t >= sinceMs;
+        })
+        : this.data.issues;
+      const sorted = [...filtered].sort((a, b) => dir * (Date.parse(String(a.updatedAt)) - Date.parse(String(b.updatedAt))));
       return sorted.slice(offset, offset + limit) as T;
     }
     if ((r = m(/^\/api\/issues\/([^/]+)\/comments$/))) {

@@ -51,7 +51,7 @@ export class ApiClient implements PaperclipReader {
   constructor(opts: ApiClientOptions) {
     this.apiBase = opts.apiBase.replace(/\/+$/, "");
     this.apiKey = opts.apiKey?.trim() || undefined;
-    this.timeoutMs = opts.timeoutMs ?? 20_000;
+    this.timeoutMs = opts.timeoutMs ?? 45_000;
     this.retries = Math.max(0, opts.retries ?? 3);
     this.retryBaseMs = Math.max(0, opts.retryBaseMs ?? 1000);
     this.fetchImpl = opts.fetchImpl ?? fetch;

@@ -11,10 +11,10 @@ import { parseDuration, printJson, relTime, table, truncate, warn } from "./lib/
 import { APP_ID, dataDirForDb, lockPathForDb, resolveDbPath } from "./lib/paths.ts";
 import { companiesSummary, getIssue, listIssues, search } from "./lib/query.ts";
 import { SCHEMA_VERSION } from "./lib/schema.ts";
-import { allSyncState, lastSyncAt } from "./lib/store.ts";
+import { allSyncState, getSyncState, lastSyncAt } from "./lib/store.ts";
 import { syncCompany, syncOneIssue, type CompanySyncResult } from "./lib/sync.ts";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 /** Data older than this is reported as "stale" in status and hinted on read commands. */
 const STALE_AFTER_MS = Number(process.env.PAPERCLIPCRAWL_STALE_AFTER_MS ?? 30 * 60 * 1000);
 
@@ -27,8 +27,8 @@ Commands
   doctor [--json]                    Check paths, schema, WAL, FTS5, auth resolution, no-secrets
   status [--json]                    crawlkit.control.v1 control surface: counts, last sync, staleness
   sync [--profile N | --all] [--company-id ID] [--since ISO] [--full]
-       [--comments none|changed|all] [--if-stale 5m] [--timeout 20s] [--retries 3]
-       [--concurrency 4] [--json] [--quiet]
+       [--comments none|changed|all] [--if-stale 5m] [--timeout 45s] [--retries 3]
+       [--page-size 100] [--concurrency 4] [--json] [--quiet]
                                      Pull companies/issues/comments/approvals/agents/projects
   sync issue <idOrIdentifier>        Deep-hydrate one issue + its full comment thread
   search <query> [--company-id ID] [--status csv] [--comments] [--limit N] [--json]
@@ -60,7 +60,7 @@ interface Opts {
   json?: boolean; help?: boolean; version?: boolean; all?: boolean; full?: boolean; since?: string;
   comments?: string; ifStale?: string; quiet?: boolean; vacuum?: boolean; status?: string;
   assigneeAgentId?: string; projectId?: string; match?: string; limit?: string; raw?: boolean;
-  includeComments?: boolean; concurrency?: string; timeout?: string; retries?: string;
+  includeComments?: boolean; concurrency?: string; timeout?: string; retries?: string; pageSize?: string;
 }
 
 function parse(argv: string[]): { opts: Opts; positionals: string[] } {
@@ -95,6 +95,7 @@ function parse(argv: string[]): { opts: Opts; positionals: string[] } {
       concurrency: { type: "string" },
       timeout: { type: "string" },
       retries: { type: "string" },
+      "page-size": { type: "string" },
     },
   });
   const v = values as Record<string, string | boolean | undefined>;
@@ -109,6 +110,7 @@ function parse(argv: string[]): { opts: Opts; positionals: string[] } {
       match: v.match as string | undefined, limit: v.limit as string | undefined, raw: Boolean(v.raw),
       includeComments: Boolean(v["with-comments"]), concurrency: v.concurrency as string | undefined,
       timeout: v.timeout as string | undefined, retries: v.retries as string | undefined,
+      pageSize: v["page-size"] as string | undefined,
     },
     positionals,
   };
@@ -380,10 +382,17 @@ async function cmdSync(opts: Opts, positionals: string[]): Promise<void> {
 
   if (opts.ifStale) {
     const maxAge = parseDuration(opts.ifStale);
-    const last = lastSyncAt(db);
-    if (last && Date.now() - Date.parse(last) < maxAge) {
+    const nowMs = Date.now();
+    targets = targets.filter((t) => {
+      if (!t.companyId) return true;
+      const st = getSyncState(db, t.profileName, t.companyId, "issues");
+      if (!st || st.last_status !== "ok" || !st.last_sync_at) return true;
+      return nowMs - Date.parse(st.last_sync_at) >= maxAge;
+    });
+    if (targets.length === 0) {
+      const last = lastSyncAt(db);
       if (opts.json) printJson({ skipped: true, reason: "fresh", last_sync_at: last });
-      else log(`fresh (last sync ${relTime(last)} < ${opts.ifStale}); skipping`);
+      else log(`fresh (all target(s) synced within ${opts.ifStale}); skipping`);
       db.close();
       return;
     }
@@ -392,6 +401,12 @@ async function cmdSync(opts: Opts, positionals: string[]): Promise<void> {
   const comments = (opts.comments ?? "changed") as "none" | "changed" | "all";
   if (!["none", "changed", "all"].includes(comments)) fail("--comments must be none|changed|all");
   const concurrency = opts.concurrency ? Math.max(1, Number(opts.concurrency) || 4) : 4;
+  let pageSize: number | undefined;
+  if (opts.pageSize !== undefined) {
+    const n = Number(opts.pageSize);
+    if (!Number.isInteger(n) || n < 1 || n > 1000) fail(`invalid --page-size: ${opts.pageSize} (expected 1..1000)`, 64);
+    pageSize = n;
+  }
 
   let lock;
   try {
@@ -409,7 +424,7 @@ async function cmdSync(opts: Opts, positionals: string[]): Promise<void> {
     for (const t of targets) {
       if (t.authSource === "none") log(`[${t.profileName}] warning: no credential resolved; requests will be unauthenticated`);
       const api = new ApiClient({ apiBase: t.apiBase, apiKey: t.apiKey, ...clientTuning(opts) });
-      const r = await syncCompany(db, api, t, { full: opts.full, since: opts.since, comments, concurrency, log });
+      const r = await syncCompany(db, api, t, { full: opts.full, since: opts.since, comments, concurrency, pageSize, log });
       results.push(r);
     }
   } finally {
