@@ -33,7 +33,8 @@ describe("sync engine", () => {
     expect(dump).not.toContain("LEAK");
     expect(dump).not.toContain(TARGET.apiKey!);
 
-    // Upstream: i3 gets a comment without changing updatedAt (done → not re-hydrated), i1 changes (re-hydrated), i2 active (re-hydrated).
+    // Upstream: i3 gets a comment without changing updatedAt (done → not re-hydrated),
+    // i1 changes (re-hydrated), i2 is active and just synced (< 24h backstop → skipped on incremental).
     stub.data.comments[String(i3.id)] = [comment(String(i3.id), 1, "late comment")];
     stub.data.comments[String(i2.id)]!.push(comment(String(i2.id), 3, "third"));
     const i1b = { ...i1, title: "Issue 1 renamed", updatedAt: new Date(Date.UTC(2026, 0, 3)).toISOString() };
@@ -43,12 +44,23 @@ describe("sync engine", () => {
     const r2 = await syncCompany(t.db, stub, TARGET, {});
     expect(r2.mode).toBe("incremental");
     expect(r2.issuesChanged).toBe(1);
-    expect(r2.commentsHydrated).toBe(2); // i1 (changed) + i2 (active); i3 is done and unchanged
+    expect(r2.commentsHydrated).toBe(1); // only i1 (changed); i2 was freshly synced and unchanged, i3 is done
     expect(getIssue(t.db, "TST-1")?.row.title).toBe("Issue 1 renamed");
-    expect(getIssue(t.db, "TST-2")?.comments).toHaveLength(3);
+    expect(getIssue(t.db, "TST-2")?.comments).toHaveLength(2);
     expect(getIssue(t.db, "TST-3")?.comments).toHaveLength(0);
+    expect(stub.calls.filter((c) => c.includes(`/issues/${i2.id}/comments`))).toHaveLength(0);
     expect(stub.calls.filter((c) => c.includes(`/issues/${i3.id}/comments`))).toHaveLength(0);
     expect(getSyncState(t.db, "test", COMPANY_ID, "issues")?.cursor).toBe(i1b.updatedAt);
+
+    // Once i2's comments_synced_at ages past the backstop window, incremental sync re-hydrates it.
+    t.db.query("UPDATE issues SET comments_synced_at=? WHERE id=?").run("2020-01-01T00:00:00.000Z", String(i2.id));
+    stub.calls = [];
+    const r2b = await syncCompany(t.db, stub, TARGET, {});
+    expect(r2b.mode).toBe("incremental");
+    expect(r2b.issuesChanged).toBe(0);
+    expect(r2b.commentsHydrated).toBe(1); // stale active backstop catches i2
+    expect(getIssue(t.db, "TST-2")?.comments).toHaveLength(3);
+    expect(stub.calls.filter((c) => c.includes(`/issues/${i3.id}/comments`))).toHaveLength(0);
 
     // --full re-hydrates everything and prunes issues that vanished upstream.
     stub.data.issues = [i1b, i2];

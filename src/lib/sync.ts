@@ -14,16 +14,24 @@ export const ISSUE_PAGE = 100;
 export const MIN_ISSUE_PAGE = 25;
 /** Server contract: comments limit ≤ 500, afterCommentId, order asc|desc. */
 export const COMMENT_PAGE = 500;
-/** Open statuses whose comment threads may move without bumping issue.updatedAt. */
+/** Open statuses whose comment threads get a periodic backstop re-check even without updatedAt change. */
 export const ACTIVE_STATUSES = new Set(["todo", "in_progress", "in_review", "blocked"]);
+/**
+ * Paperclip's addComment updates issue.updatedAt, so changedIds already catches
+ * new comments on incremental sync. Only backstop-poll unchanged active issues
+ * when their comments have never been synced or are older than this window.
+ */
+export const DEFAULT_ACTIVE_COMMENT_RESYNC_MS = 24 * 60 * 60 * 1000;
 
 export interface SyncOptions {
   /** Ignore cursors; list everything and prune rows upstream no longer returns. */
   full?: boolean;
   /** Only pull issues updated at/after this ISO time (overrides cursor). */
   since?: string;
-  /** none: skip comment hydration. changed: changed + active issues (default). all: every issue. */
+  /** none: skip comment hydration. changed: changed + stale/unsynced active issues (default). all: every issue. */
   comments?: "none" | "changed" | "all";
+  /** Backstop resync interval (ms) for unchanged active issues in comments="changed" mode. Default 24h; 0 forces every run. */
+  activeCommentResyncMs?: number;
   /** Max concurrent comment fetches. */
   concurrency?: number;
   /** Initial issues page size (halves adaptively down to MIN_ISSUE_PAGE on retryable errors). */
@@ -312,9 +320,15 @@ export async function syncCompany(db: Database, api: PaperclipReader, target: Re
     if (commentsMode === "all" || mode === "full") {
       ids = db.query<{ id: string }, [string]>("SELECT id FROM issues WHERE company_id=?").all(companyId).map((r) => r.id);
     } else {
-      const active = db.query<{ id: string }, [string]>(
-        `SELECT id FROM issues WHERE company_id=? AND status IN (${[...ACTIVE_STATUSES].map((st) => `'${st}'`).join(",")})`,
-      ).all(companyId).map((r) => r.id);
+      const resyncMs = opts.activeCommentResyncMs ?? DEFAULT_ACTIVE_COMMENT_RESYNC_MS;
+      const statusList = [...ACTIVE_STATUSES].map((st) => `'${st}'`).join(",");
+      const active = resyncMs <= 0
+        ? db.query<{ id: string }, [string]>(
+            `SELECT id FROM issues WHERE company_id=? AND status IN (${statusList})`,
+          ).all(companyId).map((r) => r.id)
+        : db.query<{ id: string }, [string, string]>(
+            `SELECT id FROM issues WHERE company_id=? AND status IN (${statusList}) AND (comments_synced_at IS NULL OR comments_synced_at < ?)`,
+          ).all(companyId, new Date(Date.now() - resyncMs).toISOString()).map((r) => r.id);
       ids = [...new Set([...changedIds, ...active])];
     }
     if (ids.length > 0) {
